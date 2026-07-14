@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut } from 'firebase/auth';
-import { getFirestore, doc, setDoc, onSnapshot } from 'firebase/firestore';
+import { getFirestore, doc, setDoc, getDoc, onSnapshot } from 'firebase/firestore';
 import { 
   LayoutDashboard, Users, CheckSquare, BarChart, Calendar, 
   Settings, Bell, Search, Moon, Sun, Filter, Plus, 
@@ -51,6 +51,26 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'digital-infusive-agency-id';
+const hasFirebaseConfig = Boolean(firebaseConfig?.apiKey && firebaseConfig.apiKey !== 'REPLACE_ME' && firebaseConfig?.projectId && firebaseConfig.projectId !== 'REPLACE_ME');
+const localKey = (key) => `infusive_pms_${appId}_${key}`;
+
+const readLocalData = (key, fallback) => {
+  try {
+    const stored = window.localStorage.getItem(localKey(key));
+    return stored ? JSON.parse(stored) : fallback;
+  } catch (err) {
+    console.error(`Local data read failed for ${key}:`, err);
+    return fallback;
+  }
+};
+
+const writeLocalData = (key, value) => {
+  try {
+    window.localStorage.setItem(localKey(key), JSON.stringify(value));
+  } catch (err) {
+    console.error(`Local data save failed for ${key}:`, err);
+  }
+};
 
 // --- INITIAL DATA GENERATORS (V7: BILLING & EXTENDED ROLES) ---
 const getInitialMonthData = (client) => {
@@ -101,6 +121,98 @@ const getInitialProjectData = (client) => {
 const INITIAL_CLIENTS_DATA = { list: [] };
 const INITIAL_USERS_DATA = { userList: [] };
 
+const normalizeUsers = (raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { userList: Array.isArray(raw) ? raw : [] };
+  }
+  const list = raw.userList ?? raw.users;
+  return { ...raw, userList: Array.isArray(list) ? list : [] };
+};
+
+const normalizeClients = (raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { list: Array.isArray(raw) ? raw : [] };
+  }
+  const listRaw = raw.list ?? raw.clients;
+  const list = Array.isArray(listRaw) ? listRaw : [];
+  return {
+    ...raw,
+    list: list.map((c) => ({
+      ...c,
+      services: (c && c.services && typeof c.services === 'object') ? c.services : { web: false, seo: false, social: false, ads: false },
+      fees: (c && c.fees && typeof c.fees === 'object') ? c.fees : { web: 0, seo: 0, social: 0, ads: 0, adBudget: 0 },
+      targets: (c && c.targets && typeof c.targets === 'object') ? c.targets : { keywords: 10, blogs: 4, backlinks: 50, reels: 10, posts: 4 }
+    }))
+  };
+};
+
+const normalizeProjectMonth = (m) => ({
+  seo: {
+    blogs: Array.isArray(m?.seo?.blogs) ? m.seo.blogs : [],
+    backlinks: Array.isArray(m?.seo?.backlinks) ? m.seo.backlinks : [],
+    onPage: Array.isArray(m?.seo?.onPage) ? m.seo.onPage : [],
+    techChecklist: Array.isArray(m?.seo?.techChecklist) ? m.seo.techChecklist : []
+  },
+  social: {
+    reels: Array.isArray(m?.social?.reels) ? m.social.reels : [],
+    posts: Array.isArray(m?.social?.posts) ? m.social.posts : []
+  },
+  ads: (m?.ads && typeof m.ads === 'object') ? m.ads : { google: { spent: 0, conversions: 0, roas: 0, cpa: 0, tasks: [] }, meta: { spent: 0, leads: 0, cpr: 0, reach: 0, tasks: [] } },
+  reports: (m?.reports && typeof m.reports === 'object') ? m.reports : { ga4: false, gsc: false, social: false, ads: false, master: false },
+  sharedAssets: Array.isArray(m?.sharedAssets) ? m.sharedAssets : []
+});
+
+const normalizeProject = (raw) => {
+  const base = raw && typeof raw === 'object' ? raw : {};
+  const monthsRaw = base.months && typeof base.months === 'object' ? base.months : {};
+  const months = {};
+  Object.keys(monthsRaw).forEach((k) => { months[k] = normalizeProjectMonth(monthsRaw[k]); });
+  if (Object.keys(months).length === 0) months['Current Month'] = normalizeProjectMonth({});
+  return {
+    website: (base.website && Array.isArray(base.website.phases)) ? base.website : { phases: [] },
+    seoKeywords: Array.isArray(base.seoKeywords) ? base.seoKeywords : [],
+    months,
+    billing: Array.isArray(base.billing) ? base.billing : []
+  };
+};
+
+const mergeByKey = (cloudArr, localArr, key) => {
+  const map = new Map();
+  [...(Array.isArray(cloudArr) ? cloudArr : []), ...(Array.isArray(localArr) ? localArr : [])].forEach((item) => {
+    if (item && item[key] != null) map.set(item[key], item); // local backup wins on id conflict
+  });
+  return Array.from(map.values());
+};
+
+const mergeProjects = (cloud, local) => {
+  const c = normalizeProject(cloud);
+  const l = normalizeProject(local);
+  const months = { ...c.months };
+  Object.keys(l.months).forEach((m) => {
+    if (!months[m]) { months[m] = l.months[m]; return; }
+    const cm = months[m], lm = l.months[m];
+    const arr = (a, b) => mergeByKey(a, b, 'id');
+    months[m] = {
+      seo: {
+        blogs: arr(cm.seo.blogs, lm.seo.blogs),
+        backlinks: arr(cm.seo.backlinks, lm.seo.backlinks),
+        onPage: arr(cm.seo.onPage, lm.seo.onPage),
+        techChecklist: arr(cm.seo.techChecklist, lm.seo.techChecklist)
+      },
+      social: { reels: arr(cm.social.reels, lm.social.reels), posts: arr(cm.social.posts, lm.social.posts) },
+      ads: { google: { ...cm.ads.google, ...lm.ads.google }, meta: { ...cm.ads.meta, ...lm.ads.meta } },
+      reports: { ...cm.reports, ...lm.reports },
+      sharedAssets: arr(cm.sharedAssets, lm.sharedAssets)
+    };
+  });
+  return {
+    website: { phases: arr(c.website.phases, l.website.phases) },
+    seoKeywords: arr(c.seoKeywords, l.seoKeywords),
+    months,
+    billing: arr(c.billing, l.billing)
+  };
+};
+
 // --- MAIN APPLICATION ---
 export default function App() {
   const [theme, setTheme] = useState('light');
@@ -116,6 +228,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('overview');
   const [selectedMonth, setSelectedMonth] = useState("Current Month");
   const [user, setUser] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [useLocalStorage, setUseLocalStorage] = useState(!hasFirebaseConfig);
+  const [cloudWarning, setCloudWarning] = useState(!hasFirebaseConfig ? 'Firebase config deploy par missing hai. Abhi browser local backup se login chalega.' : '');
   const [isUsersLoaded, setIsUsersLoaded] = useState(false);
   const [isClientsLoaded, setIsClientsLoaded] = useState(false);
   const [teamMemberProfile, setTeamMemberProfile] = useState(null);
@@ -157,37 +272,72 @@ export default function App() {
   // 1. Initialize Auth
   useEffect(() => {
     const initAuth = async () => {
+      if (!hasFirebaseConfig) {
+        setUseLocalStorage(true);
+        setAuthReady(true);
+        return;
+      }
+
       try {
         if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
           await signInWithCustomToken(auth, __initial_auth_token);
         } else {
           await signInAnonymously(auth);
         }
-      } catch (err) { console.error("Auth error:", err); }
+      } catch (err) {
+        console.error("Auth error:", err);
+        setCloudWarning('Firebase auth connect nahi hua. Netlify env vars / Firebase Anonymous Auth check karein. Abhi browser local backup use ho raha hai.');
+        setUseLocalStorage(true);
+        setAuthReady(true);
+      }
     };
     initAuth();
-    const unsubscribe = onAuthStateChanged(auth, setUser);
+    const unsubscribe = hasFirebaseConfig ? onAuthStateChanged(auth, (authUser) => {
+      setUser(authUser);
+      setAuthReady(true);
+    }) : () => {};
     return () => unsubscribe();
   }, []);
 
   // 2. Fetch Users & Clients
   useEffect(() => {
-    if (!user) return;
+    if (!authReady) return;
+
+    if (useLocalStorage || !user) {
+      setAppUsers(normalizeUsers(readLocalData('users_db_v7', INITIAL_USERS_DATA)));
+      setAppClients(normalizeClients(readLocalData('clients_db_v7', INITIAL_CLIENTS_DATA)));
+      setIsUsersLoaded(true);
+      setIsClientsLoaded(true);
+      return;
+    }
+
     const usersRef = doc(db, 'artifacts', appId, 'public', 'data', 'app_state', 'users_db_v7');
     const unsubUsers = onSnapshot(usersRef, (snap) => {
-      if (snap.exists()) setAppUsers(snap.data());
+      if (snap.exists()) setAppUsers(normalizeUsers(snap.data()));
       else { setDoc(usersRef, INITIAL_USERS_DATA).catch(console.error); setAppUsers(INITIAL_USERS_DATA); }
+      setIsUsersLoaded(true);
+    }, (err) => {
+      console.error("Users sync error:", err);
+      setCloudWarning('Users database load nahi hua. Firebase rules/env check karein. Browser local backup se continue kar rahe hain.');
+      setUseLocalStorage(true);
+      setAppUsers(normalizeUsers(readLocalData('users_db_v7', INITIAL_USERS_DATA)));
       setIsUsersLoaded(true);
     });
 
     const clientsRef = doc(db, 'artifacts', appId, 'public', 'data', 'app_state', 'clients_db_v7');
     const unsubClients = onSnapshot(clientsRef, (snap) => {
-      if (snap.exists()) setAppClients(snap.data());
+      if (snap.exists()) setAppClients(normalizeClients(snap.data()));
       else { setDoc(clientsRef, INITIAL_CLIENTS_DATA).catch(console.error); setAppClients(INITIAL_CLIENTS_DATA); }
+      setIsClientsLoaded(true);
+    }, (err) => {
+      console.error("Clients sync error:", err);
+      setCloudWarning('Clients database load nahi hua. Firebase rules/env check karein. Browser local backup se continue kar rahe hain.');
+      setUseLocalStorage(true);
+      setAppClients(normalizeClients(readLocalData('clients_db_v7', INITIAL_CLIENTS_DATA)));
       setIsClientsLoaded(true);
     });
     return () => { unsubUsers(); unsubClients(); };
-  }, [user]);
+  }, [authReady, user, useLocalStorage]);
 
   // 3. Fetch Project Data
   useEffect(() => {
@@ -204,12 +354,20 @@ export default function App() {
 
     if (!finalClientId) return;
 
+    if (useLocalStorage || !user) {
+      const cObj = appClients.list.find(c => c.id === finalClientId);
+      const initialData = getInitialProjectData(cObj);
+      const localProject = readLocalData(`client_projects_v7_${finalClientId}`, initialData);
+      setProjectData(normalizeProject(localProject));
+      setSelectedMonth(Object.keys(localProject.months || {})[0] || "Current Month");
+      return;
+    }
+
     const projectRef = doc(db, 'artifacts', appId, 'public', 'data', 'client_projects_v7', finalClientId);
     const unsubProject = onSnapshot(projectRef, (snap) => {
       if (snap.exists()) {
         const data = snap.data();
-        if(!data.billing) data.billing = []; // Retrofit old DBs
-        setProjectData(data);
+        setProjectData(normalizeProject(data));
         if (!data.months[selectedMonth]) {
           const availableMonths = Object.keys(data.months);
           if(availableMonths.length > 0) setSelectedMonth(availableMonths[availableMonths.length - 1]);
@@ -218,12 +376,16 @@ export default function App() {
         const cObj = appClients.list.find(c => c.id === finalClientId);
         const initialData = getInitialProjectData(cObj);
         setDoc(projectRef, initialData).catch(console.error);
-        setProjectData(initialData);
+        setProjectData(normalizeProject(initialData));
         setSelectedMonth("Current Month");
       }
+    }, (err) => {
+      console.error("Project sync error:", err);
+      setCloudWarning('Project database load nahi hua. Firebase rules/env check karein. Browser local backup use ho raha hai.');
+      setUseLocalStorage(true);
     });
     return () => unsubProject();
-  }, [user, activeClientId, isClientsLoaded, teamMemberProfile]);
+  }, [user, activeClientId, isClientsLoaded, teamMemberProfile, useLocalStorage]);
 
   useEffect(() => {
     if (theme === 'dark') document.documentElement.classList.add('dark');
@@ -238,20 +400,77 @@ export default function App() {
 
   const saveToCloud = async (newData) => {
     setProjectData({ ...newData });
-    if (user && activeClientId) {
+    if (activeClientId) writeLocalData(`client_projects_v7_${activeClientId}`, newData);
+    if (!useLocalStorage && user && activeClientId) {
       const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'client_projects_v7', activeClientId);
-      await setDoc(docRef, newData).catch(console.error);
+      await setDoc(docRef, newData).catch((err) => {
+        console.error(err);
+        setCloudWarning('Cloud save fail hua. Data browser local backup me saved hai; Firebase env/rules check karein.');
+        setUseLocalStorage(true);
+      });
     }
   };
 
   const saveUsersToCloud = async (newUsers) => {
-    setAppUsers(newUsers);
-    if (user) await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'app_state', 'users_db_v7'), newUsers);
+    const safeUsers = normalizeUsers(newUsers);
+    setAppUsers(safeUsers);
+    writeLocalData('users_db_v7', safeUsers);
+    if (!useLocalStorage && user) await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'app_state', 'users_db_v7'), newUsers).catch((err) => {
+      console.error(err);
+      setCloudWarning('Users cloud save fail hua. Login browser local backup me saved hai; Firebase env/rules check karein.');
+      setUseLocalStorage(true);
+    });
   };
 
   const saveClientsToCloud = async (newClients) => {
-    setAppClients(newClients);
-    if (user) await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'app_state', 'clients_db_v7'), newClients);
+    const safeClients = normalizeClients(newClients);
+    setAppClients(safeClients);
+    writeLocalData('clients_db_v7', safeClients);
+    if (!useLocalStorage && user) await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'app_state', 'clients_db_v7'), newClients).catch((err) => {
+      console.error(err);
+      setCloudWarning('Clients cloud save fail hua. Data browser local backup me saved hai; Firebase env/rules check karein.');
+      setUseLocalStorage(true);
+    });
+  };
+
+  // Recover browser-local backup into Firebase cloud (merge, nothing deleted)
+  const restoreLocalBackup = async () => {
+    if (useLocalStorage || !user) {
+      return alert('Pehle Firebase cloud se connect ho jao (app normal chal raha ho), tabhi restore hoga.');
+    }
+    if (!window.confirm('Apne browser ke LOCAL BACKUP ko Firebase Cloud mein MERGE kiya jayega. Purana + aaj ka data dono rahega. Continue?')) return;
+
+    // Users
+    const localUsers = normalizeUsers(readLocalData('users_db_v7', INITIAL_USERS_DATA));
+    const cloudUsersSnap = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'app_state', 'users_db_v7'));
+    const cloudUsers = normalizeUsers(cloudUsersSnap.exists() ? cloudUsersSnap.data() : INITIAL_USERS_DATA);
+    const mergedUsers = { userList: mergeByKey(cloudUsers.userList, localUsers.userList, 'id') };
+    await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'app_state', 'users_db_v7'), mergedUsers);
+    setAppUsers(mergedUsers); writeLocalData('users_db_v7', mergedUsers);
+
+    // Clients
+    const localClients = normalizeClients(readLocalData('clients_db_v7', INITIAL_CLIENTS_DATA));
+    const cloudClientsSnap = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'app_state', 'clients_db_v7'));
+    const cloudClients = normalizeClients(cloudClientsSnap.exists() ? cloudClientsSnap.data() : INITIAL_CLIENTS_DATA);
+    const mergedClients = { list: mergeByKey(cloudClients.list, localClients.list, 'id') };
+    await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'app_state', 'clients_db_v7'), mergedClients);
+    setAppClients(mergedClients); writeLocalData('clients_db_v7', mergedClients);
+
+    // Projects per client
+    let restored = 0;
+    for (const c of mergedClients.list) {
+      const localProj = readLocalData(`client_projects_v7_${c.id}`, null);
+      if (!localProj || typeof localProj !== 'object') continue;
+      const projRef = doc(db, 'artifacts', appId, 'public', 'data', 'client_projects_v7', c.id);
+      const cloudProjSnap = await getDoc(projRef);
+      const cloudProj = cloudProjSnap.exists() ? normalizeProject(cloudProjSnap.data()) : normalizeProject(getInitialProjectData(c));
+      const mergedProj = mergeProjects(cloudProj, normalizeProject(localProj));
+      await setDoc(projRef, mergedProj);
+      writeLocalData(`client_projects_v7_${c.id}`, mergedProj);
+      restored++;
+    }
+
+    alert(`Local backup cloud mein merge ho gaya.\nUsers: ${mergedUsers.userList.length}, Clients: ${mergedClients.list.length}, Projects restored: ${restored}.\nPage refresh kar lo.`);
   };
 
   const createNewMonth = () => {
@@ -418,7 +637,7 @@ export default function App() {
           <div className="absolute top-0 right-0 p-8 opacity-10 print:hidden"><Globe className="w-48 h-48" /></div>
           <div className="relative z-10 flex flex-col md:flex-row justify-between items-start md:items-center gap-6">
             <div>
-              <Badge type={isReadOnly ? 'success' : 'info'} className="print:hidden">{isReadOnly ? 'Client Portal' : 'Agency Operations View'}</Badge>
+              <Badge type={isReadOnly ? 'success' : 'info'} className="print:hidden">{isReadOnly ? 'Client Portal' : teamMemberProfile?.role === 'Super Admin' ? 'Agency Operations View' : 'Team Workspace'}</Badge>
               <h1 className="text-3xl font-bold mt-3 print:text-4xl">{client?.name}</h1>
               <p className="text-indigo-200 mt-1 text-lg print:text-slate-600">Monthly Progress ({selectedMonth})</p>
             </div>
@@ -449,7 +668,7 @@ export default function App() {
 
         {teamMemberProfile?.role !== 'Accounts Team' && (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mt-6">
-            {client?.services.seo && (
+            {client?.services?.seo && (
               <>
                 <Card className="p-5 flex flex-col justify-between">
                   <div className="flex justify-between items-start mb-2">
@@ -477,7 +696,7 @@ export default function App() {
               </>
             )}
 
-            {client?.services.social && (
+            {client?.services?.social && (
               <Card className="p-5 flex flex-col justify-between">
                 <div className="flex justify-between items-start mb-2">
                   <span className="text-slate-500 font-bold text-xs uppercase tracking-wider">Social Reels</span>
@@ -491,7 +710,7 @@ export default function App() {
               </Card>
             )}
 
-            {client?.services.web && (
+            {client?.services?.web && (
               <Card className="p-5 flex flex-col justify-between border-l-4 border-l-indigo-500">
                 <div className="flex justify-between items-start mb-2">
                   <span className="text-slate-500 font-bold text-xs uppercase tracking-wider">Website Build</span>
@@ -1203,10 +1422,10 @@ export default function App() {
 
     const loadClientToForm = (c) => {
       setClientFormId(c.id); setClientFormName(c.name); setClientFormOnboard(c.onboardedAt || ''); setClientFormBilling(c.nextBilling || '');
-      setClientServWeb(c.services.web); setClientFeeWeb(c.fees?.web || '');
-      setClientServSeo(c.services.seo); setClientFeeSeo(c.fees?.seo || ''); setClientTargetKw(c.targets?.keywords || 10); setClientTargetBlogs(c.targets?.blogs || 4); setClientTargetBacklinks(c.targets?.backlinks || 50);
-      setClientServSocial(c.services.social); setClientFeeSocial(c.fees?.social || ''); setClientTargetReels(c.targets?.reels || 10); setClientTargetPosts(c.targets?.posts || 4);
-      setClientServAds(c.services.ads); setClientFeeAds(c.fees?.ads || ''); setClientAdBudget(c.fees?.adBudget || '');
+      setClientServWeb(c.services?.web || false); setClientFeeWeb(c.fees?.web || '');
+      setClientServSeo(c.services?.seo || false); setClientFeeSeo(c.fees?.seo || ''); setClientTargetKw(c.targets?.keywords || 10); setClientTargetBlogs(c.targets?.blogs || 4); setClientTargetBacklinks(c.targets?.backlinks || 50);
+      setClientServSocial(c.services?.social || false); setClientFeeSocial(c.fees?.social || ''); setClientTargetReels(c.targets?.reels || 10); setClientTargetPosts(c.targets?.posts || 4);
+      setClientServAds(c.services?.ads || false); setClientFeeAds(c.fees?.ads || ''); setClientAdBudget(c.fees?.adBudget || '');
     };
 
     const resetClientForm = () => {
@@ -1219,7 +1438,7 @@ export default function App() {
 
     return (
       <div className="space-y-6 animate-in fade-in duration-500 pb-12">
-        <h2 className="text-2xl font-bold text-slate-800 dark:text-white">Agency Operations & Sales Engine</h2>
+        <h2 className="text-2xl font-bold text-slate-800 dark:text-white">{teamMemberProfile?.role === 'Super Admin' ? 'Agency Operations & Sales Engine' : 'Client Onboarding'}</h2>
         
         <Card className="p-6 border-t-4 border-t-emerald-500 bg-emerald-50/10">
           <div className="flex justify-between items-center mb-6">
@@ -1421,6 +1640,19 @@ export default function App() {
                 </table>
               </div>
             </Card>
+
+            <Card className="p-6 border-t-4 border-t-amber-500 mt-6">
+              <h3 className="font-bold text-lg text-slate-800 dark:text-slate-200 mb-2 flex items-center gap-2">
+                <DownloadCloud className="w-5 h-5 text-amber-600" /> Data Recovery (Local Backup → Cloud)
+              </h3>
+              <p className="text-xs text-slate-500 mb-4">
+                Agar kal ka data sirf is browser ke local storage mein tha (Firebase cloud mein nahi), toh ye button usse cloud mein merge karega.
+                <b> Isse browser par chalaayein jahan kal kaam hua tha.</b> Purana + aaj ka data dono rahega, kuch delete nahi hoga.
+              </p>
+              <button onClick={restoreLocalBackup} className="bg-amber-600 hover:bg-amber-700 text-white px-5 py-2.5 rounded-lg font-bold flex items-center gap-2">
+                <DownloadCloud className="w-4 h-4" /> Sync Local Backup to Cloud
+              </button>
+            </Card>
           </>
         )}
       </div>
@@ -1452,6 +1684,7 @@ export default function App() {
             <p className="text-slate-500 text-sm font-medium">Secure Agency Portal</p>
           </div>
           <div className="space-y-4">
+            {cloudWarning && <p className="text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs font-bold text-center">{cloudWarning}</p>}
             {isFirstTime && <input type="text" placeholder="Full Name" value={loginName} onChange={e => setLoginName(e.target.value)} className="w-full p-3 border border-slate-300 rounded-lg outline-none font-medium" />}
             <input type="text" placeholder="Username" value={loginUsername} onChange={e => setLoginUsername(e.target.value)} className="w-full p-3 border border-slate-300 rounded-lg outline-none font-medium" />
             <input type="password" placeholder="Password" value={loginPassword} onChange={e => setLoginPassword(e.target.value)} className="w-full p-3 border border-slate-300 rounded-lg outline-none font-medium" />
