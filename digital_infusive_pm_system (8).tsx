@@ -1647,7 +1647,7 @@ export default function App() {
               </h3>
               <p className="text-xs text-slate-500 mb-4">
                 Agar kal ka data sirf is browser ke local storage mein tha (Firebase cloud mein nahi), toh ye button usse cloud mein merge karega.
-                <b> Isse browser par chalaayein jahan kal kaam hua tha.</b> Purana + aaj ka data dono rahega, kuch delete nahi hoga.
+                Purana + aaj ka data dono rahega, kuch delete nahi hoga.
               </p>
               <button onClick={restoreLocalBackup} className="bg-amber-600 hover:bg-amber-700 text-white px-5 py-2.5 rounded-lg font-bold flex items-center gap-2">
                 <DownloadCloud className="w-4 h-4" /> Sync Local Backup to Cloud
